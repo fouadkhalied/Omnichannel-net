@@ -71,8 +71,14 @@ public static class DependencyInjection
         // Add one AddScoped line per message type as you introduce new job types.
         builder.Services.AddScoped<IOutboxMessageHandler, TodoListCreatedHandler>();
 
-        builder.Services.AddHostedService<OutboxRelayService>();
-        builder.Services.AddHostedService<OutboxWorkerService>();
+        // Only run the relay/worker when Aws:QueueUrl is actually configured (i.e. on EC2, via the
+        // systemd env file). Locally there's no queue to talk to, so skip registering them entirely -
+        // otherwise their constructors throw at host startup and break local dev/build.
+        if (!string.IsNullOrWhiteSpace(builder.Configuration["Aws:QueueUrl"]))
+        {
+            builder.Services.AddHostedService<OutboxRelayService>();
+            builder.Services.AddHostedService<OutboxWorkerService>();
+        }
     }
 
     private static void ResolveConnectionStringFromSecretsManager(IHostApplicationBuilder builder)
