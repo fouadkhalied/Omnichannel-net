@@ -1,0 +1,14 @@
+﻿<!-- See https://aka.ms/dotnet/msbuild/customize for more details on customizing your build -->
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Suppress NU1608 until Npgsql.EntityFrameworkCore.PostgreSQL 10.0.0 is released -->
+    <!-- Suppress NU1902/NU1903 (NuGet security audit) — tracked separately, revisit once patched package versions are available -->
+    <!-- Suppress NU1510 (package pruning) — some transitive overrides are still needed until framework versions catch up -->
+    <WarningsNotAsErrors>NU1608;NU1902;NU1903;NU1510</WarningsNotAsErrors>
+    <ArtifactsPath>$(MSBuildThisFileDirectory)artifacts</ArtifactsPath>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
