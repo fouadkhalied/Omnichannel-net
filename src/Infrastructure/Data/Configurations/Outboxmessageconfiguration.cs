@@ -1,4 +1,4 @@
-using _netProject.Domain.Entities;
+﻿using _netProject.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 

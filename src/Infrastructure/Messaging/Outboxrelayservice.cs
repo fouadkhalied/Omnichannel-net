@@ -1,6 +1,7 @@
-using Amazon.SQS;
+﻿using Amazon.SQS;
 using Amazon.SQS.Model;
 using _netProject.Application.Common.Interfaces;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -8,26 +9,25 @@ using Microsoft.Extensions.Logging;
 
 namespace _netProject.Infrastructure.Messaging;
 
-// Version 3->4 from the outbox video: consumes the queue, is idempotent against
-// at-least-once delivery, and lets SQS's own redrive policy (maxReceiveCount: 5,
-// configured on the queue in CDK) move poison messages to the DLQ - this class
-// never deletes a message it failed to process, it just leaves it for the
-// visibility timeout to expire and another attempt to pick it up.
-public class OutboxWorkerService : BackgroundService
+// Version 2->3 from the outbox video: reads rows the same transaction guaranteed got written,
+// and pushes them onto SQS. If this process dies mid-batch, undispatched rows just get picked
+// up again next tick - nothing is lost, and pushing to SQS twice for the same row is harmless
+// because the row only flips to DispatchedOnUtc once SendMessageAsync returns successfully.
+public class OutboxRelayService : BackgroundService
 {
-    private const int MaxMessagesPerPoll = 10;
-    private const int LongPollSeconds = 20;
+    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(5);
+    private const int BatchSize = 20;
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IAmazonSQS _sqs;
-    private readonly ILogger<OutboxWorkerService> _logger;
+    private readonly ILogger<OutboxRelayService> _logger;
     private readonly string _queueUrl;
 
-    public OutboxWorkerService(
+    public OutboxRelayService(
         IServiceScopeFactory scopeFactory,
         IAmazonSQS sqs,
         IConfiguration configuration,
-        ILogger<OutboxWorkerService> logger)
+        ILogger<OutboxRelayService> logger)
     {
         _scopeFactory = scopeFactory;
         _sqs = sqs;
@@ -40,99 +40,53 @@ public class OutboxWorkerService : BackgroundService
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            ReceiveMessageResponse response;
             try
             {
-                response = await _sqs.ReceiveMessageAsync(new ReceiveMessageRequest
-                {
-                    QueueUrl = _queueUrl,
-                    MaxNumberOfMessages = MaxMessagesPerPoll,
-                    WaitTimeSeconds = LongPollSeconds,
-                    MessageAttributeNames = new List<string> { "All" }
-                }, stoppingToken);
+                await RelayPendingMessagesAsync(stoppingToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to poll SQS; backing off");
-                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
-                continue;
+                _logger.LogError(ex, "Outbox relay iteration failed");
             }
 
-            foreach (var message in response.Messages)
-            {
-                await ProcessMessageAsync(message, stoppingToken);
-            }
+            await Task.Delay(PollInterval, stoppingToken);
         }
     }
 
-    private async Task ProcessMessageAsync(Message message, CancellationToken ct)
+    private async Task RelayPendingMessagesAsync(CancellationToken ct)
     {
         using var scope = _scopeFactory.CreateScope();
         var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
-        var handlers = scope.ServiceProvider.GetServices<IOutboxMessageHandler>();
 
-        if (!message.MessageAttributes.TryGetValue("OutboxMessageId", out var idAttribute) ||
-            !int.TryParse(idAttribute.StringValue, out var outboxMessageId))
+        var pending = await context.OutboxMessages
+            .Where(m => m.DispatchedOnUtc == null)
+            .OrderBy(m => m.OccurredOnUtc)
+            .Take(BatchSize)
+            .ToListAsync(ct);
+
+        if (pending.Count == 0)
         {
-            _logger.LogWarning("SQS message {ReceiptHandle} has no valid OutboxMessageId attribute; discarding.", message.ReceiptHandle);
-            await DeleteAsync(message, ct);
             return;
         }
 
-        var outboxMessage = await context.OutboxMessages.FindAsync(new object[] { outboxMessageId }, ct);
-        if (outboxMessage is null)
+        foreach (var message in pending)
         {
-            _logger.LogWarning("Outbox message {Id} referenced by SQS no longer exists; discarding.", outboxMessageId);
-            await DeleteAsync(message, ct);
-            return;
+            await _sqs.SendMessageAsync(new SendMessageRequest
+            {
+                QueueUrl = _queueUrl,
+                MessageBody = message.Payload,
+                MessageAttributes = new Dictionary<string, MessageAttributeValue>
+                {
+                    ["MessageType"] = new MessageAttributeValue { DataType = "String", StringValue = message.Type },
+                    ["OutboxMessageId"] = new MessageAttributeValue { DataType = "Number", StringValue = message.Id.ToString() }
+                }
+            }, ct);
+
+            message.DispatchedOnUtc = DateTimeOffset.UtcNow;
         }
 
-        // Idempotency check: SQS is at-least-once, so this message may already have been
-        // processed by a previous delivery. If so, this is a harmless duplicate - drop it.
-        if (outboxMessage.CompletedOnUtc is not null)
-        {
-            _logger.LogInformation("Outbox message {Id} already completed; skipping duplicate delivery.", outboxMessageId);
-            await DeleteAsync(message, ct);
-            return;
-        }
+        await context.SaveChangesAsync(ct);
 
-        var handler = handlers.FirstOrDefault(h => h.MessageType == outboxMessage.Type);
-        if (handler is null)
-        {
-            // No handler will ever exist for this until you add one - retrying won't help,
-            // so log loudly (this should page someone) and drop rather than looping forever.
-            _logger.LogError("No IOutboxMessageHandler registered for message type '{Type}'.", outboxMessage.Type);
-            await DeleteAsync(message, ct);
-            return;
-        }
-
-        try
-        {
-            await handler.HandleAsync(outboxMessage.Payload, ct);
-
-            outboxMessage.CompletedOnUtc = DateTimeOffset.UtcNow;
-            await context.SaveChangesAsync(ct);
-
-            await DeleteAsync(message, ct);
-        }
-        catch (Exception ex)
-        {
-            outboxMessage.RetryCount++;
-            outboxMessage.Error = ex.Message;
-            await context.SaveChangesAsync(ct);
-
-            _logger.LogError(ex, "Outbox message {Id} failed (attempt {Attempt})", outboxMessageId, outboxMessage.RetryCount);
-
-            // Deliberately not deleting: the message stays in-flight until the visibility
-            // timeout (30s, set in CDK) expires, then SQS redelivers it. After 5 failed
-            // receives total, SQS's redrive policy moves it to the DLQ automatically.
-        }
+        _logger.LogInformation("Relayed {Count} outbox message(s) to SQS", pending.Count);
     }
-
-    private Task DeleteAsync(Message message, CancellationToken ct) =>
-        _sqs.DeleteMessageAsync(new DeleteMessageRequest
-        {
-            QueueUrl = _queueUrl,
-            ReceiptHandle = message.ReceiptHandle
-        }, ct);
 }
