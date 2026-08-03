@@ -20,11 +20,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
+
       - run: dotnet restore
       - run: dotnet build --no-restore -c Release
+
+      - name: Install Playwright browsers
+        run: pwsh artifacts/bin/Web.AcceptanceTests/release/playwright.ps1 install --with-deps chromium
+
       - run: dotnet test --no-build -c Release
 
   deploy_backend:
