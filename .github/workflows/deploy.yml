@@ -119,9 +119,12 @@ jobs:
       - name: Sync build to S3
         working-directory: ${{ env.FRONTEND_DIR }}
         run: |
-          # Recent Angular CLI nests output under dist/<app-name>/browser/;
-          # older versions use dist/<app-name>/ directly - adjust the glob if needed.
-          aws s3 sync ./dist/*/browser "s3://${{ secrets.AWS_FRONTEND_BUCKET }}" --delete
+          BUILD_DIR=$(find ./dist -type d -name "browser" | head -1)
+          if [ -z "$BUILD_DIR" ]; then
+            BUILD_DIR=$(find ./dist -maxdepth 2 -type d | tail -1)
+          fi
+          echo "Syncing from: $BUILD_DIR"
+          aws s3 sync "$BUILD_DIR" "s3://${{ secrets.AWS_FRONTEND_BUCKET }}" --delete
 
       - name: Invalidate CloudFront cache
         run: |
@@ -129,4 +132,3 @@ jobs:
             --distribution-id "${{ secrets.AWS_CLOUDFRONT_DISTRIBUTION_ID }}" \
             --paths "/*"
 
-            
