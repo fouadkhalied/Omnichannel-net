@@ -36,6 +36,7 @@
     <PackageVersion Include="Reqnroll.NUnit" Version="3.3.4" />
     <PackageVersion Include="Aspire.Npgsql.EntityFrameworkCore.PostgreSQL" Version="13.2.0" />
     <PackageVersion Include="Aspire.Hosting.Azure.PostgreSQL" Version="13.2.0" />
+    <PackageVersion Include="Aspire.Hosting.PostgreSQL" Version="13.2.0" />
     <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.1" />
     <PackageVersion Include="Aspire.Hosting.AppHost" Version="13.2.0" />
     <PackageVersion Include="Aspire.Hosting.Azure.AppContainers" Version="13.2.0" />
@@ -51,5 +52,6 @@
     <PackageVersion Include="System.Security.Cryptography.Xml" Version="10.0.6" />
     <PackageVersion Include="AWSSDK.SecretsManager" Version="3.7.400.60" />
     <PackageVersion Include="AWSSDK.SQS" Version="3.7.400.60" />
+    
   </ItemGroup>
 </Project>
