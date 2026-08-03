@@ -4,7 +4,6 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using _netProject.Shared;
 
 namespace _netProject.Application.FunctionalTests.Infrastructure;
 
@@ -13,7 +12,7 @@ public class WebApiFactory(string connectionString) : WebApplicationFactory<Prog
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder
-            .UseSetting($"ConnectionStrings:{Services.Database}", connectionString);
+            .UseSetting($"ConnectionStrings:{_netProject.Shared.Services.Database}", connectionString);
 
         builder.ConfigureTestServices(services =>
         {
