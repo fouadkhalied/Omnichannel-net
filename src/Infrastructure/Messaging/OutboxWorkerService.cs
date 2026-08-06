@@ -1,108 +1,109 @@
-﻿using Amazon.SQS;
-using Amazon.SQS.Model;
+using System.Text;
 using _netProject.Application.Common.Interfaces;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 
 namespace _netProject.Infrastructure.Messaging;
 
-// Version 3->4 from the outbox video: consumes the queue, is idempotent against
-// at-least-once delivery, and lets SQS's own redrive policy (maxReceiveCount: 5,
-// configured on the queue in CDK) move poison messages to the DLQ - this class
-// never deletes a message it failed to process, it just leaves it for the
-// visibility timeout to expire and another attempt to pick it up.
+// Version 3->4 from the outbox video: consumes the queue, is idempotent against at-least-once
+// delivery, and dead-letters after 5 attempts. RabbitMQ has no built-in "maxReceiveCount" like
+// SQS, so retry counting is done by hand here: on failure, ack the original delivery (we're
+// taking over redelivery bookkeeping ourselves) and republish with an incremented RetryCount
+// header - back onto the main queue if under the limit, onto the DLQ once it's exceeded.
 public class OutboxWorkerService : BackgroundService
 {
-    private const int MaxMessagesPerPoll = 10;
-    private const int LongPollSeconds = 20;
+    private const int MaxAttempts = 5;
 
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly IAmazonSQS _sqs;
+    private readonly IConnection _connection;
     private readonly ILogger<OutboxWorkerService> _logger;
-    private readonly string _queueUrl;
+    private readonly string _queueName;
+    private readonly string _deadLetterQueueName;
+    private IChannel? _channel;
 
     public OutboxWorkerService(
         IServiceScopeFactory scopeFactory,
-        IAmazonSQS sqs,
+        IConnection connection,
         IConfiguration configuration,
         ILogger<OutboxWorkerService> logger)
     {
         _scopeFactory = scopeFactory;
-        _sqs = sqs;
+        _connection = connection;
         _logger = logger;
-        _queueUrl = configuration["Aws:QueueUrl"]
-            ?? throw new InvalidOperationException("Configuration key 'Aws:QueueUrl' is missing.");
+        _queueName = configuration["RabbitMq:QueueName"] ?? "outbox-messages";
+        _deadLetterQueueName = configuration["RabbitMq:DeadLetterQueueName"] ?? "outbox-messages-dlq";
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            ReceiveMessageResponse response;
-            try
-            {
-                response = await _sqs.ReceiveMessageAsync(new ReceiveMessageRequest
-                {
-                    QueueUrl = _queueUrl,
-                    MaxNumberOfMessages = MaxMessagesPerPoll,
-                    WaitTimeSeconds = LongPollSeconds,
-                    MessageAttributeNames = new List<string> { "All" }
-                }, stoppingToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "Failed to poll SQS; backing off");
-                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
-                continue;
-            }
+        _channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
+        await _channel.QueueDeclareAsync(_queueName, durable: true, exclusive: false, autoDelete: false, cancellationToken: stoppingToken);
+        await _channel.QueueDeclareAsync(_deadLetterQueueName, durable: true, exclusive: false, autoDelete: false, cancellationToken: stoppingToken);
 
-            foreach (var message in response.Messages)
-            {
-                await ProcessMessageAsync(message, stoppingToken);
-            }
+        var consumer = new AsyncEventingBasicConsumer(_channel);
+        consumer.ReceivedAsync += async (_, ea) => await ProcessMessageAsync(ea, stoppingToken);
+
+        await _channel.BasicConsumeAsync(_queueName, autoAck: false, consumer: consumer, cancellationToken: stoppingToken);
+
+        // The consumer callback above does the actual work; just keep the service alive
+        // until shutdown is requested.
+        try
+        {
+            await Task.Delay(Timeout.Infinite, stoppingToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
         }
     }
 
-    private async Task ProcessMessageAsync(Message message, CancellationToken ct)
+    private async Task ProcessMessageAsync(BasicDeliverEventArgs ea, CancellationToken ct)
     {
         using var scope = _scopeFactory.CreateScope();
         var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
         var handlers = scope.ServiceProvider.GetServices<IOutboxMessageHandler>();
 
-        if (!message.MessageAttributes.TryGetValue("OutboxMessageId", out var idAttribute) ||
-            !int.TryParse(idAttribute.StringValue, out var outboxMessageId))
+        var headers = ea.BasicProperties.Headers;
+        if (headers is null ||
+            !headers.TryGetValue("OutboxMessageId", out var idValue) ||
+            idValue is not int outboxMessageId)
         {
-            _logger.LogWarning("SQS message {ReceiptHandle} has no valid OutboxMessageId attribute; discarding.", message.ReceiptHandle);
-            await DeleteAsync(message, ct);
+            _logger.LogWarning("RabbitMQ message missing a valid OutboxMessageId header; discarding.");
+            await _channel!.BasicAckAsync(ea.DeliveryTag, false, ct);
             return;
         }
+
+        var retryCount = headers.TryGetValue("RetryCount", out var rc) && rc is int rcInt ? rcInt : 0;
 
         var outboxMessage = await context.OutboxMessages.FindAsync(new object[] { outboxMessageId }, ct);
         if (outboxMessage is null)
         {
-            _logger.LogWarning("Outbox message {Id} referenced by SQS no longer exists; discarding.", outboxMessageId);
-            await DeleteAsync(message, ct);
+            _logger.LogWarning("Outbox message {Id} referenced by RabbitMQ no longer exists; discarding.", outboxMessageId);
+            await _channel!.BasicAckAsync(ea.DeliveryTag, false, ct);
             return;
         }
 
-        // Idempotency check: SQS is at-least-once, so this message may already have been
-        // processed by a previous delivery. If so, this is a harmless duplicate - drop it.
+        // Idempotency check: at-least-once delivery means this message may already have been
+        // processed by an earlier delivery. If so, this is a harmless duplicate - drop it.
         if (outboxMessage.CompletedOnUtc is not null)
         {
             _logger.LogInformation("Outbox message {Id} already completed; skipping duplicate delivery.", outboxMessageId);
-            await DeleteAsync(message, ct);
+            await _channel!.BasicAckAsync(ea.DeliveryTag, false, ct);
             return;
         }
 
-        var handler = handlers.FirstOrDefault(h => h.MessageType == outboxMessage.Type);
+        var messageType = headers.TryGetValue("MessageType", out var mt) ? mt?.ToString() : outboxMessage.Type;
+        var handler = handlers.FirstOrDefault(h => h.MessageType == messageType);
         if (handler is null)
         {
             // No handler will ever exist for this until you add one - retrying won't help,
             // so log loudly (this should page someone) and drop rather than looping forever.
-            _logger.LogError("No IOutboxMessageHandler registered for message type '{Type}'.", outboxMessage.Type);
-            await DeleteAsync(message, ct);
+            _logger.LogError("No IOutboxMessageHandler registered for message type '{Type}'.", messageType);
+            await _channel!.BasicAckAsync(ea.DeliveryTag, false, ct);
             return;
         }
 
@@ -113,26 +114,51 @@ public class OutboxWorkerService : BackgroundService
             outboxMessage.CompletedOnUtc = DateTimeOffset.UtcNow;
             await context.SaveChangesAsync(ct);
 
-            await DeleteAsync(message, ct);
+            await _channel!.BasicAckAsync(ea.DeliveryTag, false, ct);
         }
         catch (Exception ex)
         {
-            outboxMessage.RetryCount++;
+            outboxMessage.RetryCount = retryCount + 1;
             outboxMessage.Error = ex.Message;
             await context.SaveChangesAsync(ct);
 
             _logger.LogError(ex, "Outbox message {Id} failed (attempt {Attempt})", outboxMessageId, outboxMessage.RetryCount);
 
-            // Deliberately not deleting: the message stays in-flight until the visibility
-            // timeout (30s, set in CDK) expires, then SQS redelivers it. After 5 failed
-            // receives total, SQS's redrive policy moves it to the DLQ automatically.
+            // Ack the original delivery regardless - retry bookkeeping is handled via the
+            // RetryCount header on a republished copy, not RabbitMQ's native requeue.
+            await _channel!.BasicAckAsync(ea.DeliveryTag, false, ct);
+
+            if (outboxMessage.RetryCount >= MaxAttempts)
+            {
+                await PublishAsync(_deadLetterQueueName, outboxMessage.Id, outboxMessage.Type, outboxMessage.Payload, outboxMessage.RetryCount, ct);
+                _logger.LogError("Outbox message {Id} exceeded {Max} attempts; moved to DLQ.", outboxMessageId, MaxAttempts);
+            }
+            else
+            {
+                await PublishAsync(_queueName, outboxMessage.Id, outboxMessage.Type, outboxMessage.Payload, outboxMessage.RetryCount, ct);
+            }
         }
     }
 
-    private Task DeleteAsync(Message message, CancellationToken ct) =>
-        _sqs.DeleteMessageAsync(new DeleteMessageRequest
+    private async Task PublishAsync(string queueName, int outboxMessageId, string type, string payload, int retryCount, CancellationToken ct)
+    {
+        var props = new BasicProperties
         {
-            QueueUrl = _queueUrl,
-            ReceiptHandle = message.ReceiptHandle
-        }, ct);
+            Persistent = true,
+            Headers = new Dictionary<string, object?>
+            {
+                ["MessageType"] = type,
+                ["OutboxMessageId"] = outboxMessageId,
+                ["RetryCount"] = retryCount
+            }
+        };
+
+        await _channel!.BasicPublishAsync(
+            exchange: string.Empty,
+            routingKey: queueName,
+            mandatory: false,
+            basicProperties: props,
+            body: Encoding.UTF8.GetBytes(payload),
+            cancellationToken: ct);
+    }
 }

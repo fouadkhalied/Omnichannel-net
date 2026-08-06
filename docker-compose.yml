@@ -1,0 +1,33 @@
+services:
+  outbox-postgres:
+    image: postgres:17
+    container_name: outbox-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: outboxdb
+      POSTGRES_USER: outboxapp
+      POSTGRES_PASSWORD: ${OUTBOX_DB_PASSWORD}   # set in .env, never commit the real value
+    volumes:
+      - outbox_pg_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"   # 5433 host-side, so it doesn't collide with Chatwoot's Postgres on 5432
+    mem_limit: 256m
+    memswap_limit: 256m   # equal to mem_limit disables swap - hits the cap, gets OOM-killed, not silently slow
+    cpus: 0.5
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"    # AMQP - your .NET app connects here
+      - "15672:15672"  # management UI - http://<vps-ip>:15672
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+
+volumes:
+  outbox_pg_data:
+  rabbitmq_data:

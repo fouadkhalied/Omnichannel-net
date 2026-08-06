@@ -1,7 +1,3 @@
-﻿using System.Text.Json;
-using Amazon.SecretsManager;
-using Amazon.SecretsManager.Model;
-using Amazon.SQS;
 using _netProject.Application.Common.Interfaces;
 using _netProject.Infrastructure.Data;
 using _netProject.Infrastructure.Data.Interceptors;
@@ -13,6 +9,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
+using RabbitMQ.Client;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
@@ -20,11 +17,8 @@ public static class DependencyInjection
 {
     public static void AddInfrastructureServices(this IHostApplicationBuilder builder)
     {
-        // On EC2 (AWS_SECRET_ARN set via systemd env), pull DB creds from Secrets Manager
-        // and inject them into configuration before anything below reads the connection string.
-        // Locally (no AWS_SECRET_ARN), falls through untouched - Aspire/appsettings.Development.json still drive it.
-        ResolveConnectionStringFromSecretsManager(builder);
-
+        // No Secrets Manager anymore - on the VPS this comes from a plain ConnectionStrings__Database
+        // env var set in the systemd EnvironmentFile. Locally, Aspire/appsettings.Development.json drive it.
         var connectionString = builder.Configuration.GetConnectionString(Services.Database);
         Guard.Against.Null(connectionString, message: $"Connection string '{Services.Database}' not found.");
 
@@ -64,45 +58,33 @@ public static class DependencyInjection
         builder.Services.AddSingleton(TimeProvider.System);
         builder.Services.AddTransient<IIdentityService, IdentityService>();
 
-        // Credentials come from the EC2 instance role automatically - nothing to configure here.
-        builder.Services.AddSingleton<IAmazonSQS>(_ => new AmazonSQSClient());
-
         // Outbox pattern: handlers are resolved by OutboxWorkerService via IOutboxMessageHandler.MessageType.
         // Add one AddScoped line per message type as you introduce new job types.
         builder.Services.AddScoped<IOutboxMessageHandler, TodoListCreatedHandler>();
 
-        // Only run the relay/worker when Aws:QueueUrl is actually configured (i.e. on EC2, via the
-        // systemd env file). Locally there's no queue to talk to, so skip registering them entirely -
-        // otherwise their constructors throw at host startup and break local dev/build.
-        if (!string.IsNullOrWhiteSpace(builder.Configuration["Aws:QueueUrl"]))
+        // Only run the relay/worker when RabbitMq:HostName is actually configured (i.e. on the VPS,
+        // via the systemd env file / docker-compose network). Locally with nothing configured, skip
+        // registering them entirely so a missing broker doesn't break local dev/build.
+        var rabbitMqHost = builder.Configuration["RabbitMq:HostName"];
+        if (!string.IsNullOrWhiteSpace(rabbitMqHost))
         {
+            builder.Services.AddSingleton<IConnection>(_ =>
+            {
+                var factory = new ConnectionFactory
+                {
+                    HostName = rabbitMqHost,
+                    Port = int.TryParse(builder.Configuration["RabbitMq:Port"], out var port) ? port : 5672,
+                    UserName = builder.Configuration["RabbitMq:UserName"] ?? "guest",
+                    Password = builder.Configuration["RabbitMq:Password"] ?? "guest"
+                };
+
+                // RabbitMQ.Client 7.x is async-first; blocking here is fine since this only
+                // runs once at startup to hand DI a ready-to-use singleton connection.
+                return factory.CreateConnectionAsync().GetAwaiter().GetResult();
+            });
+
             builder.Services.AddHostedService<OutboxRelayService>();
             builder.Services.AddHostedService<OutboxWorkerService>();
         }
-    }
-
-    private static void ResolveConnectionStringFromSecretsManager(IHostApplicationBuilder builder)
-    {
-        var secretArn = builder.Configuration["AWS_SECRET_ARN"];
-        if (string.IsNullOrWhiteSpace(secretArn))
-        {
-            return;
-        }
-
-        using var client = new AmazonSecretsManagerClient(); // EC2 instance role, no access keys anywhere
-        var response = client
-            .GetSecretValueAsync(new GetSecretValueRequest { SecretId = secretArn })
-            .GetAwaiter()
-            .GetResult();
-
-        var secret = JsonSerializer.Deserialize<JsonElement>(response.SecretString);
-        var connectionString =
-            $"Host={secret.GetProperty("host").GetString()};" +
-            $"Port={secret.GetProperty("port").GetInt32()};" +
-            $"Database={secret.GetProperty("dbname").GetString()};" +
-            $"Username={secret.GetProperty("username").GetString()};" +
-            $"Password={secret.GetProperty("password").GetString()}";
-
-        builder.Configuration[$"ConnectionStrings:{Services.Database}"] = connectionString;
     }
 }

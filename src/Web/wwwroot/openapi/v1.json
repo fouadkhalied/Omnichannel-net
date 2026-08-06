@@ -4,11 +4,6 @@
     "title": "_netProject.Web | v1",
     "version": "1.0.0"
   },
-  "servers": [
-    {
-      "url": "http://localhost:5000/"
-    }
-  ],
   "paths": {
     "/api/TodoItems": {
       "post": {

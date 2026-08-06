@@ -15,7 +15,7 @@ public class TodoListCreatedHandler : IOutboxMessageHandler
         _logger = logger;
     }
 
-    public string MessageType => "TodoListCreated";
+    public string MessageType => "TodoListCreatedEvent";
 
     public Task HandleAsync(string payload, CancellationToken cancellationToken)
     {

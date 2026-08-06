@@ -1,6 +1,7 @@
 ﻿using System.Reflection;
 using _netProject.Application.Common.Interfaces;
 using _netProject.Domain.Entities;
+using _netProject.Infrastructure.Data.Models;
 using _netProject.Infrastructure.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;

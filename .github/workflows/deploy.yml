@@ -4,15 +4,10 @@ on:
   push:
     branches: [main]
 
-permissions:
-  id-token: write   # required for GitHub OIDC -> AWS role assumption
-  contents: read
-
 env:
-  AWS_REGION: us-east-1                    # <-- match your CDK deploy region
   DOTNET_VERSION: '10.0.x'
-  # Path to the Angular app - update to match your actual folder (the one AppHost's
-  # AddJavaScriptApp points at). AppHost itself is never invoked in this pipeline.
+  # Path to the Angular app - the folder AppHost's AddJavaScriptApp points at.
+  # AppHost itself is never invoked in this pipeline.
   FRONTEND_DIR: 'src/Web/ClientApp'
 
 jobs:
@@ -34,7 +29,7 @@ jobs:
       - run: dotnet test --no-build -c Release
 
   deploy_backend:
-    needs: test              # only runs if the test job above succeeded
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,51 +46,40 @@ jobs:
           cd publish
           zip -r ../release.zip .
 
-      - name: Debug OIDC token claims
-        run: |
-          IDTOKEN=$(curl -sSL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
-          echo "$IDTOKEN" | cut -d. -f2 | base64 -d 2>/dev/null | jq .    
-
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Copy build to VPS
+        uses: appleboy/scp-action@v0.1.7
         with:
-          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}   # GitHubActionsDeployRole ARN from cdk deploy outputs
-          aws-region: ${{ env.AWS_REGION }}
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          source: "release.zip"
+          target: "/tmp/"
 
-      - name: Upload build to S3
-        run: |
-          aws s3 cp release.zip "s3://${{ secrets.AWS_DEPLOYMENT_BUCKET }}/releases/release-${{ github.sha }}.zip"
-
-      - name: Deploy on EC2 via SSM Run Command
-        run: |
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "${{ secrets.AWS_API_INSTANCE_ID }}" \
-            --document-name "AWS-RunShellScript" \
-            --comment "Deploy ${{ github.sha }}" \
-            --parameters commands="[
-              \"aws s3 cp s3://${{ secrets.AWS_DEPLOYMENT_BUCKET }}/releases/release-${{ github.sha }}.zip /tmp/release.zip\",
-              \"sudo rm -rf /opt/webapi_new\",
-              \"sudo mkdir -p /opt/webapi_new\",
-              \"sudo unzip -o /tmp/release.zip -d /opt/webapi_new\",
-              \"sudo systemctl stop webapi\",
-              \"sudo rm -rf /opt/webapi\",
-              \"sudo mv /opt/webapi_new /opt/webapi\",
-              \"sudo systemctl start webapi\"
-            ]" \
-            --query "Command.CommandId" --output text)
-
-          echo "Waiting for SSM command $COMMAND_ID to finish..."
-          aws ssm wait command-executed \
-            --command-id "$COMMAND_ID" \
-            --instance-id "${{ secrets.AWS_API_INSTANCE_ID }}"
-
-          aws ssm get-command-invocation \
-            --command-id "$COMMAND_ID" \
-            --instance-id "${{ secrets.AWS_API_INSTANCE_ID }}"
+      - name: Unpack and restart service on VPS
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          script: |
+            sudo rm -rf /opt/webapi_new
+            sudo mkdir -p /opt/webapi_new
+            sudo unzip -o /tmp/release.zip -d /opt/webapi_new
+            sudo chown -R webapi-svc:webapi-svc /opt/webapi_new
+            sudo chmod +x /opt/webapi_new/_netProject.Web
+            sudo systemctl stop webapi || true
+            sudo rm -rf /opt/webapi
+            sudo mv /opt/webapi_new /opt/webapi
+            sudo systemctl daemon-reload
+            sudo systemctl enable webapi
+            sudo systemctl start webapi
+            sleep 3
+            sudo systemctl status webapi --no-pager
 
   deploy_frontend:
-    needs: test               # runs in parallel with deploy_backend, both gated on tests passing
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,25 +94,25 @@ jobs:
           npm ci
           npm run build
 
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Sync build to S3
+      - name: Find build output directory
         working-directory: ${{ env.FRONTEND_DIR }}
+        id: build_dir
         run: |
-          BUILD_DIR=$(find ./dist -type d -name "browser" | head -1)
-          if [ -z "$BUILD_DIR" ]; then
-            BUILD_DIR=$(find ./dist -maxdepth 2 -type d | tail -1)
+          # Recent Angular CLI nests output under dist/<app-name>/browser/;
+          # older versions use dist/<app-name>/ directly.
+          DIR=$(find ./dist -type d -name "browser" | head -1)
+          if [ -z "$DIR" ]; then
+            DIR=$(find ./dist -maxdepth 2 -type d | tail -1)
           fi
-          echo "Syncing from: $BUILD_DIR"
-          aws s3 sync "$BUILD_DIR" "s3://${{ secrets.AWS_FRONTEND_BUCKET }}" --delete
+          echo "path=$DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Invalidate CloudFront cache
-        run: |
-          aws cloudfront create-invalidation \
-            --distribution-id "${{ secrets.AWS_CLOUDFRONT_DISTRIBUTION_ID }}" \
-            --paths "/*"
-
+      - name: Sync build to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          source: "${{ env.FRONTEND_DIR }}/${{ steps.build_dir.outputs.path }}/*"
+          target: "/opt/outbox-stack/frontend"
+          strip_components: 4
