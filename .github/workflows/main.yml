@@ -1,0 +1,118 @@
+name: Build, Test, Deploy
+
+on:
+  push:
+    branches: [main]
+
+env:
+  DOTNET_VERSION: '10.0.x'
+  # Path to the Angular app - the folder AppHost's AddJavaScriptApp points at.
+  # AppHost itself is never invoked in this pipeline.
+  FRONTEND_DIR: 'src/Web/ClientApp'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - run: dotnet restore
+      - run: dotnet build --no-restore -c Release
+
+      - name: Install Playwright browsers
+        run: pwsh artifacts/bin/Web.AcceptanceTests/release/playwright.ps1 install --with-deps chromium
+
+      - run: dotnet test --no-build -c Release
+
+  deploy_backend:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Publish Web project
+        run: dotnet publish src/Web -c Release -o ./publish
+
+      - name: Zip the publish output
+        run: |
+          cd publish
+          zip -r ../release.zip .
+
+      - name: Copy build to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          source: "release.zip"
+          target: "/tmp/"
+
+      - name: Unpack and restart service on VPS
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          script: |
+            sudo rm -rf /opt/webapi_new
+            sudo mkdir -p /opt/webapi_new
+            sudo unzip -o /tmp/release.zip -d /opt/webapi_new
+            sudo chown -R webapi-svc:webapi-svc /opt/webapi_new
+            sudo chmod +x /opt/webapi_new/_netProject.Web
+            sudo systemctl stop webapi || true
+            sudo rm -rf /opt/webapi
+            sudo mv /opt/webapi_new /opt/webapi
+            sudo systemctl daemon-reload
+            sudo systemctl enable webapi
+            sudo systemctl start webapi
+            sleep 3
+            sudo systemctl status webapi --no-pager
+
+  deploy_frontend:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Angular app
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Find build output directory
+        working-directory: ${{ env.FRONTEND_DIR }}
+        id: build_dir
+        run: |
+          # Recent Angular CLI nests output under dist/<app-name>/browser/;
+          # older versions use dist/<app-name>/ directly.
+          DIR=$(find ./dist -type d -name "browser" | head -1)
+          if [ -z "$DIR" ]; then
+            DIR=$(find ./dist -maxdepth 2 -type d | tail -1)
+          fi
+          echo "path=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Sync build to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          source: "${{ env.FRONTEND_DIR }}/${{ steps.build_dir.outputs.path }}/*"
+          target: "/opt/outbox-stack/frontend"
+          strip_components: 4
