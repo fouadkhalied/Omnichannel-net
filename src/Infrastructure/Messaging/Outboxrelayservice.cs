@@ -1,5 +1,5 @@
 using System.Text;
-using _netProject.Application.Common.Interfaces;
+using _netProject.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -59,7 +59,7 @@ public class OutboxRelayService : BackgroundService
     private async Task RelayPendingMessagesAsync(CancellationToken ct)
     {
         using var scope = _scopeFactory.CreateScope();
-        var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
         var pending = await context.OutboxMessages
             .Where(m => m.DispatchedOnUtc == null)
@@ -80,7 +80,7 @@ public class OutboxRelayService : BackgroundService
                 Headers = new Dictionary<string, object?>
                 {
                     ["MessageType"] = message.Type,
-                    ["OutboxMessageId"] = message.Id,
+                    ["OutboxMessageId"] = message.Id.ToString(),
                     ["RetryCount"] = 0
                 }
             };

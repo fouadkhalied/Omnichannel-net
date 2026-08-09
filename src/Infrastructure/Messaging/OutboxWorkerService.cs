@@ -1,5 +1,5 @@
 using System.Text;
-using _netProject.Application.Common.Interfaces;
+using _netProject.Infrastructure.Data;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -64,13 +64,12 @@ public class OutboxWorkerService : BackgroundService
     private async Task ProcessMessageAsync(BasicDeliverEventArgs ea, CancellationToken ct)
     {
         using var scope = _scopeFactory.CreateScope();
-        var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var handlers = scope.ServiceProvider.GetServices<IOutboxMessageHandler>();
 
         var headers = ea.BasicProperties.Headers;
-        if (headers is null ||
-            !headers.TryGetValue("OutboxMessageId", out var idValue) ||
-            idValue is not int outboxMessageId)
+        if (headers is null || !TryReadHeaderString(headers, "OutboxMessageId", out var idText) ||
+            !Guid.TryParse(idText, out var outboxMessageId))
         {
             _logger.LogWarning("RabbitMQ message missing a valid OutboxMessageId header; discarding.");
             await _channel!.BasicAckAsync(ea.DeliveryTag, false, ct);
@@ -96,7 +95,7 @@ public class OutboxWorkerService : BackgroundService
             return;
         }
 
-        var messageType = headers.TryGetValue("MessageType", out var mt) ? mt?.ToString() : outboxMessage.Type;
+        var messageType = TryReadHeaderString(headers, "MessageType", out var mt) ? mt : outboxMessage.Type;
         var handler = handlers.FirstOrDefault(h => h.MessageType == messageType);
         if (handler is null)
         {
@@ -140,7 +139,7 @@ public class OutboxWorkerService : BackgroundService
         }
     }
 
-    private async Task PublishAsync(string queueName, int outboxMessageId, string type, string payload, int retryCount, CancellationToken ct)
+    private async Task PublishAsync(string queueName, Guid outboxMessageId, string type, string payload, int retryCount, CancellationToken ct)
     {
         var props = new BasicProperties
         {
@@ -148,7 +147,7 @@ public class OutboxWorkerService : BackgroundService
             Headers = new Dictionary<string, object?>
             {
                 ["MessageType"] = type,
-                ["OutboxMessageId"] = outboxMessageId,
+                ["OutboxMessageId"] = outboxMessageId.ToString(),
                 ["RetryCount"] = retryCount
             }
         };
@@ -160,5 +159,26 @@ public class OutboxWorkerService : BackgroundService
             basicProperties: props,
             body: Encoding.UTF8.GetBytes(payload),
             cancellationToken: ct);
+    }
+
+    // RabbitMQ.Client decodes AMQP long-strings back as byte[] on receipt, not string - only
+    // values you never round-tripped through the wire (or explicitly typed) come back as
+    // string. This handles either shape so header reads don't silently misparse.
+    private static bool TryReadHeaderString(IDictionary<string, object?> headers, string key, out string? value)
+    {
+        if (!headers.TryGetValue(key, out var raw) || raw is null)
+        {
+            value = null;
+            return false;
+        }
+
+        value = raw switch
+        {
+            byte[] bytes => Encoding.UTF8.GetString(bytes),
+            string s => s,
+            _ => raw.ToString()
+        };
+
+        return !string.IsNullOrEmpty(value);
     }
 }

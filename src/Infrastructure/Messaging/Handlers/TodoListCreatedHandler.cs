@@ -1,5 +1,4 @@
-﻿using _netProject.Application.Common.Interfaces;
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 
 namespace _netProject.Infrastructure.Messaging.Handlers;
 
