@@ -6,18 +6,31 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.EntityFrameworkCore;
 
 namespace _netProject.Infrastructure.Data;
 
 public static class InitialiserExtensions
 {
-    public static async Task InitialiseDatabaseAsync(this WebApplication app)
+    // Safe to call in every environment, including production - applies pending
+    // migrations only, never touches seed/demo data.
+    public static async Task MigrateDatabaseAsync(this WebApplication app)
     {
         using var scope = app.Services.CreateScope();
 
         var initialiser = scope.ServiceProvider.GetRequiredService<ApplicationDbContextInitialiser>();
 
         await initialiser.InitialiseAsync();
+    }
+
+    // Dev-only: creates a well-known admin credential (administrator@localhost /
+    // Administrator1!) and demo Todo data. Never call this in production.
+    public static async Task SeedDatabaseAsync(this WebApplication app)
+    {
+        using var scope = app.Services.CreateScope();
+
+        var initialiser = scope.ServiceProvider.GetRequiredService<ApplicationDbContextInitialiser>();
+
         await initialiser.SeedAsync();
     }
 }
@@ -41,9 +54,9 @@ public class ApplicationDbContextInitialiser
     {
         try
         {
-            // See https://jasontaylor.dev/ef-core-database-initialisation-strategies
-            await _context.Database.EnsureDeletedAsync();
-            await _context.Database.EnsureCreatedAsync();
+            // Applies any pending migrations on startup. Safe to run every time:
+            // if there's nothing new to apply, this is a no-op. Never drops data.
+            await _context.Database.MigrateAsync();
         }
         catch (Exception ex)
         {

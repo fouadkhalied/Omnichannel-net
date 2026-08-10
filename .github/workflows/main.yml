@@ -77,6 +77,9 @@ jobs:
             sudo unzip -o /tmp/release.zip -d /opt/webapi_new
             sudo chown -R webapi-svc:webapi-svc /opt/webapi_new
             sudo chmod +x /opt/webapi_new/_netProject.Web
+
+            # Service start applies any pending EF Core migrations automatically
+            # (app.MigrateDatabaseAsync() runs on startup) - nothing extra needed here.
             sudo systemctl stop webapi || true
             sudo rm -rf /opt/webapi
             sudo mv /opt/webapi_new /opt/webapi

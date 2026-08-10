@@ -13,10 +13,15 @@ builder.AddWebServices();
 
 var app = builder.Build();
 
+// Applies pending EF Core migrations. Runs in every environment - safe by
+// design (MigrateAsync never drops data, and is a no-op if already current).
+await app.MigrateDatabaseAsync();
+
 // Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())
 {
-    await app.InitialiseDatabaseAsync();
+    // Dev-only: seeds a known admin login + demo data. Never call in production.
+    await app.SeedDatabaseAsync();
 }
 else
 {
